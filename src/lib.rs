@@ -176,7 +176,7 @@ impl Default for StoreBuilder {
         Self {
             cfg: Config {
                 max_in_memory_entries: 1024,
-                compaction_threshold: 4,
+                compaction_threshold: 32,
             },
         }
     }
@@ -455,25 +455,22 @@ mod tests {
         os::unix::fs::FileExt,
         path,
         sync::atomic::{AtomicU64, Ordering},
-        time::SystemTime,
     };
 
     use crate::record::Record;
 
     use super::*;
 
-    static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn unique_tmp_path() -> PathBuf {
-        let mut path = env::temp_dir();
-        path.push(format!(
-            "{}_{}",
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_millis(),
-            FILE_COUNTER.fetch_add(1, Ordering::AcqRel),
-        ));
+        let path = env::current_dir()
+            .unwrap()
+            .join("tmp/test")
+            .join(COUNTER.fetch_add(1, Ordering::AcqRel).to_string());
+        if path.exists() && path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        }
         path
     }
 
