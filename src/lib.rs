@@ -34,7 +34,7 @@ macro_rules! err {
         let path: &Path = $path;
         Error::IO {
             path: path.to_path_buf(),
-            error_msg: format!("{}", $error),
+            context: String::from(""),
             error: $error,
         }
     }};
@@ -43,7 +43,7 @@ macro_rules! err {
         let path: &Path = $path;
             Error::IO {
             path: path.to_path_buf(),
-            error_msg: format!("{}: {}", format!($($arg)*), $error),
+            context: format!($($arg)*),
             error: $error,
         } }
     };
@@ -52,7 +52,7 @@ macro_rules! err {
             let path: &Path = $path;
             Error::InvalidArgument {
                 path: path.to_path_buf(),
-                msg: format!($($arg)*),
+                context: format!($($arg)*),
             }
         }
     };
@@ -61,7 +61,7 @@ macro_rules! err {
             let path: &Path = $path;
             Error::Corrupted {
                 path: path.to_path_buf(),
-                msg: format!($($arg)*),
+                context: format!($($arg)*),
             }
         }
     };
@@ -70,7 +70,7 @@ macro_rules! err {
         let path: &Path = $path;
         Error::Poisoned {
             path: path.to_path_buf(),
-            msg: format!($($arg)*),
+            context: format!($($arg)*),
         }
         }
     };
@@ -79,7 +79,7 @@ macro_rules! err {
         let path: &Path = $path;
         Error::Poisoned {
             path: path.to_path_buf(),
-            msg: String::from(""),
+            context: String::from(""),
         }
         }
     };
@@ -91,25 +91,65 @@ use crate::merge::merge;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{path}: IO: {error_msg}")]
+    #[error("{path}: IO: {context}")]
     IO {
         path: PathBuf,
         #[source]
         error: io::Error,
-        error_msg: String,
+        context: String,
     },
-    #[error("{path}: invalid argument: {msg}")]
-    InvalidArgument { path: PathBuf, msg: String },
-    #[error("{path}: corrupted: {msg}")]
-    Corrupted { path: PathBuf, msg: String },
-    #[error("{path}: poisoned: {msg}")]
-    Poisoned { path: PathBuf, msg: String },
+    #[error("{path}: invalid argument: {context}")]
+    InvalidArgument { path: PathBuf, context: String },
+    #[error("{path}: corrupted: {context}")]
+    Corrupted { path: PathBuf, context: String },
+    #[error("{path}: poisoned: {context}")]
+    Poisoned { path: PathBuf, context: String },
 }
 
 impl Error {
     fn io(path: impl AsRef<Path>) -> impl FnOnce(io::Error) -> Self {
         let path = path.as_ref().to_path_buf();
         move |e| err!("io", &path, e)
+    }
+
+    fn context(self, added: impl AsRef<str>) -> Self {
+        let added = added.as_ref();
+        match self {
+            Self::IO {
+                path,
+                error,
+                context,
+            } => Self::IO {
+                path,
+                error,
+                context: format!("{added}: {context}"),
+            },
+            Self::InvalidArgument { path, context } => Self::InvalidArgument {
+                path,
+                context: format!("{added}: {context}"),
+            },
+            Self::Corrupted { path, context } => Self::Corrupted {
+                path,
+                context: format!("{added}: {context}"),
+            },
+            Self::Poisoned { path, context } => Self::Poisoned {
+                path,
+                context: format!("{added}: {context}"),
+            },
+        }
+    }
+}
+
+trait ErrorExt: Sized {
+    fn context(self, added: impl AsRef<str>) -> Self;
+}
+
+impl<T> ErrorExt for Result<T, Error> {
+    fn context(self, added: impl AsRef<str>) -> Self {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e.context(added)),
+        }
     }
 }
 
@@ -160,10 +200,18 @@ impl<'a, V> From<Value<&'a V>> for Return<'a, V> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consistency {
+    AbsoluteConsistency,
+    CorruptedTailRecovery { sync_interval: u64 },
+    PointInTimeRecovery { sync_interval: u64 },
+}
+
 #[derive(Debug)]
 struct Config {
     max_in_memory_entries: usize,
     compaction_threshold: u64,
+    consistency: Consistency,
 }
 
 #[derive(Debug)]
@@ -177,6 +225,7 @@ impl Default for StoreBuilder {
             cfg: Config {
                 max_in_memory_entries: 1024,
                 compaction_threshold: 32,
+                consistency: Consistency::PointInTimeRecovery { sync_interval: 64 },
             },
         }
     }
@@ -205,6 +254,11 @@ impl StoreBuilder {
         self.cfg.compaction_threshold = new;
         self
     }
+
+    pub fn consistency(mut self, new: Consistency) -> Self {
+        self.cfg.consistency = new;
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -226,7 +280,9 @@ where
 {
     fn open(dir_path: impl AsRef<Path>, cfg: Config) -> Result<Self, Error> {
         let dir = dir_path.as_ref().to_path_buf();
-        fs::create_dir_all(&dir).map_err(Error::io(&dir))?;
+        fs::create_dir_all(&dir)
+            .map_err(Error::io(&dir))
+            .context("create dir")?;
 
         let lock_path = dir.join("lock");
         let lock = match File::create_new(&lock_path) {
@@ -249,7 +305,7 @@ where
 
         let sstables_dir = dir.join("sstables");
         fs::create_dir_all(&sstables_dir).map_err(Error::io(&sstables_dir))?;
-        let sstables = sstable::open_all(&sstables_dir)?;
+        let sstables = sstable::open_all(&sstables_dir).context("open SSTables")?;
         let max_idx = sstables.last().map(|t| t.idx).unwrap_or_default();
 
         let sstables_tmp_dir = dir.join("sstables_tmp");
@@ -259,9 +315,10 @@ where
         fs::create_dir_all(&logs_dir).map_err(Error::io(&logs_dir))?;
 
         let mut map: BTreeMap<K, Value<V>> = BTreeMap::new();
-        let log_idx = log::replay_all(&logs_dir, max_idx, &mut map)?;
+        let log_idx = log::replay_all(&logs_dir, max_idx, &mut map, cfg.consistency)
+            .context("replay WALs")?;
         let log_path = logs_dir.join(log_idx.to_string());
-        let log = Log::open(log_path)?;
+        let log = Log::open(log_path, cfg.consistency).context("open log")?;
 
         Ok(Self {
             max_sstable_idx: max_idx,
@@ -360,7 +417,7 @@ where
                 self.sstables.push_back(table);
 
                 let new_log_path = self.dir.join("logs").join((idx + 1).to_string());
-                let log = Log::open(new_log_path).map_err(|e| {
+                let log = Log::open(new_log_path, self.cfg.consistency).map_err(|e| {
                     self.poisoned = true;
                     err!("poisoned", &self.dir, "{e}")
                 })?;
@@ -454,20 +511,26 @@ mod tests {
         fs::{self, OpenOptions},
         os::unix::fs::FileExt,
         path,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::Mutex,
     };
 
     use crate::record::Record;
 
     use super::*;
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static COUNTER: Mutex<u64> = Mutex::new(0);
 
     pub(crate) fn unique_tmp_path() -> PathBuf {
-        let path = env::current_dir()
-            .unwrap()
-            .join("tmp/test")
-            .join(COUNTER.fetch_add(1, Ordering::AcqRel).to_string());
+        let tmp_dir = env::current_dir().unwrap().join("tmp/test");
+        let mut id = COUNTER.lock().unwrap();
+        if *id == 0 {
+            if tmp_dir.exists() {
+                fs::remove_dir_all(&tmp_dir).unwrap();
+            }
+            fs::create_dir_all(&tmp_dir).unwrap();
+        }
+        *id += 1;
+        let path = tmp_dir.join(id.to_string());
         if path.exists() && path.is_dir() {
             fs::remove_dir_all(&path).unwrap();
         }
@@ -476,6 +539,7 @@ mod tests {
 
     pub(crate) fn open_rw_tmp_file() -> (File, PathBuf) {
         let path = unique_tmp_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(true)
