@@ -3,7 +3,8 @@ const _: () = compile_error!("this is a UNIX only crate");
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
+use std::fmt::Debug;
 use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
@@ -12,6 +13,7 @@ use std::io::ErrorKind::AlreadyExists;
 use std::io::ErrorKind::Interrupted;
 use std::mem;
 use std::os::fd::AsRawFd;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -88,6 +90,7 @@ macro_rules! err {
 pub(crate) use err;
 
 use crate::merge::merge;
+use crate::sstable::CompactionLevel;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -200,6 +203,7 @@ impl<'a, V> From<Value<&'a V>> for Return<'a, V> {
     }
 }
 
+// TODO: Make WAL user space buffering optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consistency {
     AbsoluteConsistency,
@@ -224,7 +228,7 @@ impl Default for StoreBuilder {
         Self {
             cfg: Config {
                 max_in_memory_entries: 1024,
-                compaction_threshold: 32,
+                compaction_threshold: 1024,
                 consistency: Consistency::PointInTimeRecovery { sync_interval: 64 },
             },
         }
@@ -261,14 +265,13 @@ impl StoreBuilder {
     }
 }
 
-#[derive(Debug)]
 pub struct Store<K, V> {
     _lock: File,
     dir: PathBuf,
     cfg: Config,
     map: BTreeMap<K, Value<V>>,
     log: Log,
-    sstables: VecDeque<SSTable<K, V>>,
+    levels: Vec<CompactionLevel<K, V>>,
     max_sstable_idx: u64,
     poisoned: bool,
 }
@@ -306,7 +309,11 @@ where
         let sstables_dir = dir.join("sstables");
         fs::create_dir_all(&sstables_dir).map_err(Error::io(&sstables_dir))?;
         let sstables = sstable::open_all(&sstables_dir).context("open SSTables")?;
-        let max_idx = sstables.last().map(|t| t.idx).unwrap_or_default();
+        let max_idx = sstables
+            .iter()
+            .filter_map(|t| t.max_idx())
+            .max()
+            .unwrap_or(0);
 
         let sstables_tmp_dir = dir.join("sstables_tmp");
         fs::create_dir_all(&sstables_tmp_dir).map_err(Error::io(sstables_tmp_dir))?;
@@ -323,7 +330,7 @@ where
         Ok(Self {
             max_sstable_idx: max_idx,
             poisoned: false,
-            sstables: VecDeque::from(sstables),
+            levels: sstables,
             dir,
             _lock: lock,
             cfg,
@@ -342,12 +349,7 @@ where
             .insert(k, Value::from(v))
             .map(Return::from)
             .unwrap_or_default();
-        if self.map.len() > self.cfg.max_in_memory_entries {
-            self.flush()?;
-            if self.sstables.len() as u64 > self.cfg.compaction_threshold {
-                self.compact()?;
-            }
-        }
+        self.flush_if_required()?;
         Ok(v)
     }
 
@@ -357,13 +359,7 @@ where
         }
         self.log.append::<K, V>(&k, Value::Tombstone)?;
         self.map.insert(k, Value::Tombstone);
-        if self.map.len() > self.cfg.max_in_memory_entries {
-            self.flush()?;
-            if self.sstables.len() as u64 > self.cfg.compaction_threshold {
-                self.compact()?;
-            }
-        }
-        Ok(())
+        self.flush_if_required()
     }
 
     pub fn get<'a, Q>(&'a self, k: &Q) -> Result<Return<'a, V>, Error>
@@ -382,12 +378,39 @@ where
         K: Borrow<Q>,
         Q: Ord + ?Sized,
     {
-        for table in self.sstables.iter().rev() {
-            if let Some(value) = table.binary_search(k)? {
-                return Ok(Return::from(value));
+        for level in &self.levels {
+            for table in level.iter().rev() {
+                if let Some(value) = table.binary_search(k)? {
+                    return Ok(Return::from(value));
+                }
             }
         }
         Ok(Return::None)
+    }
+
+    fn flush_if_required(&mut self) -> Result<(), Error> {
+        if self.map.len() > self.cfg.max_in_memory_entries {
+            self.flush()?;
+            for (i, level) in self.levels.iter().enumerate() {
+                let max_tables_on_level =
+                    (self.cfg.compaction_threshold / 2u64.pow(i as u32)).max(2);
+                if level.len() as u64 > max_tables_on_level {
+                    self.compact(level.level)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_level(&mut self, dir: &Path, level: u64) -> io::Result<()> {
+        fs::create_dir_all(dir).and_then(|_| sync_directory(self.dir.join("sstables")))?;
+        self.levels.push(CompactionLevel {
+            tables: BTreeSet::new(),
+            dir: dir.to_path_buf(),
+            level,
+        });
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), Error> {
@@ -395,8 +418,12 @@ where
         self.max_sstable_idx += 1;
 
         let tmp_path = self.dir.join("sstables_tmp").join(idx.to_string());
-        let dir = self.dir.join("sstables");
-        let path = dir.join(idx.to_string());
+        let dir = self.dir.join("sstables/1");
+        if self.levels.is_empty() {
+            self.create_level(&dir, 1).map_err(Error::io(&dir))?;
+        }
+        let level = self.levels.first_mut().unwrap();
+        let path = level.dir.join(idx.to_string());
 
         let create_table = || -> Result<SSTable<K, V>, Error> {
             let file = File::create_new(&tmp_path).map_err(Error::io(&tmp_path))?;
@@ -405,7 +432,7 @@ where
                 &tmp_path,
                 self.map.iter().map(|(k, v)| Ok((k, v.as_ref()))),
             )?;
-            let mut table = SSTable::open(tmp_path.clone(), idx)?;
+            let mut table = SSTable::open(tmp_path.clone(), 1, idx)?;
             fs::rename(&tmp_path, &path).map_err(Error::io(&path))?;
             sync_directory(&dir).map_err(|e| err!("io", &path, e, "fsync {}", dir.display()))?;
             table.path = path.clone();
@@ -414,7 +441,7 @@ where
         match create_table() {
             Ok(table) => {
                 self.map.clear();
-                self.sstables.push_back(table);
+                level.push(table);
 
                 let new_log_path = self.dir.join("logs").join((idx + 1).to_string());
                 let log = Log::open(new_log_path, self.cfg.consistency).map_err(|e| {
@@ -436,29 +463,51 @@ where
         }
     }
 
-    fn compact(&mut self) -> Result<(), Error> {
-        assert!(self.sstables.len() >= 2);
-        let (older, newer) = (&self.sstables[0], &self.sstables[1]);
+    fn compact(&mut self, level: u64) -> Result<(), Error> {
+        assert!(level >= 1);
+        let levels = self.levels.len();
+        let new_level = level + 1;
+        let new_dir = self.dir.join(format!("sstables/{}", new_level));
+        if (levels as u64) < new_level {
+            self.create_level(&new_dir, new_level)
+                .map_err(Error::io(&new_dir))?;
+        }
 
-        let dir = self.dir.join("sstables");
+        let old_level = self.levels.get_mut(level as usize - 1).expect("level idx");
+        let (older, newer) = match (old_level.tables.pop_first(), old_level.tables.pop_first()) {
+            (None, None) => return Ok(()),
+            (None, Some(table)) | (Some(table), None) => {
+                old_level.tables.insert(table);
+                return Ok(());
+            }
+            (Some(lhs), Some(rhs)) => (lhs, rhs),
+        };
+
         let tmp_path = self.dir.join("sstables_tmp").join(newer.idx.to_string());
+        let new_path = new_dir.join(newer.idx.to_string());
+
         let write_merged_table = || -> Result<SSTable<K, V>, Error> {
             let file = File::create(&tmp_path).map_err(Error::io(&tmp_path))?;
-            let tuples = merge(newer, older);
+            let tuples = merge(&newer, &older);
             sstable::write(file, &tmp_path, tuples)?;
-            let table: SSTable<K, V> = SSTable::open(tmp_path.clone(), newer.idx)?;
-            fs::rename(&tmp_path, &newer.path).map_err(Error::io(&newer.path))?;
-            sync_directory(&dir).map_err(Error::io(&dir))?;
+            let mut table: SSTable<K, V> = SSTable::open(tmp_path.clone(), new_level, newer.idx)?;
+            fs::rename(&tmp_path, &new_path).map_err(Error::io(&new_path))?;
+            sync_directory(&new_dir).map_err(Error::io(&new_dir))?;
+            table.path = new_path;
             Ok(table)
         };
         match write_merged_table() {
-            Ok(mut table) => {
-                let _ = fs::remove_file(self.sstables.pop_front().unwrap().path);
-                table.path = self.sstables.pop_front().unwrap().path;
-                self.sstables.push_front(table);
+            Ok(table) => {
+                let _ = fs::remove_file(&older.path);
+                let _ = fs::remove_file(&newer.path);
+                let new_level = self.levels.get_mut(new_level as usize - 1).expect("level");
+                new_level.push(table);
                 Ok(())
             }
             Err(err) => {
+                let old_level = self.levels.get_mut(level as usize - 1).expect("level idx");
+                old_level.push(older);
+                old_level.push(newer);
                 let _ = fs::remove_file(&tmp_path);
                 match err {
                     // Either of the input tables (which are currently loaded) or the newly written table is corrupted. Either case is unrecoverable.
@@ -476,20 +525,20 @@ where
 
 pub(crate) fn sync_directory(dir: impl AsRef<Path>) -> io::Result<()> {
     let file = fs::File::open(dir)?;
-    sync_file(&file, true)
+    sync_file(file.as_raw_fd(), true)
 }
 
-pub(crate) fn sync_file(file: &File, metadata: bool) -> io::Result<()> {
+pub(crate) fn sync_file(file: RawFd, metadata: bool) -> io::Result<()> {
     #[cfg(not(target_vendor = "apple"))]
-    let fsync = |file: &File| {
+    let fsync = |file: RawFd| {
         if metadata {
-            unsafe { libc::fsync(file.as_raw_fd()) }
+            unsafe { libc::fsync(file) }
         } else {
-            unsafe { libc::fdatasync(file.as_raw_fd()) }
+            unsafe { libc::fdatasync(file) }
         }
     };
     #[cfg(target_vendor = "apple")]
-    let fsync = |file: &File| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+    let fsync = |file: RawFd| unsafe { libc::fcntl(file, libc::F_FULLFSYNC) };
 
     loop {
         if fsync(file) == 0 {
@@ -502,6 +551,20 @@ pub(crate) fn sync_file(file: &File, metadata: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+impl<K, V> Debug for Store<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("dir", &self.dir)
+            .field("cfg", &self.cfg)
+            .field("map", &self.map.len())
+            .field("log", &self.log)
+            .field("levels", &self.levels)
+            .field("max_sstable_idx", &self.max_sstable_idx)
+            .field("poisoned", &self.poisoned)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -555,7 +618,10 @@ mod tests {
     ) -> (SSTable<K, V>, path::PathBuf) {
         let (file, path) = open_rw_tmp_file();
         sstable::write(file, &path, map.iter().map(|(k, v)| Ok((k, v.as_ref())))).unwrap();
-        (SSTable::open(path.clone(), 2).unwrap(), path.to_path_buf())
+        (
+            SSTable::open(path.clone(), 1, 2).unwrap(),
+            path.to_path_buf(),
+        )
     }
 
     #[test]
@@ -705,17 +771,24 @@ mod tests {
         let path = dbg!(unique_tmp_path());
         let mut store: Store<_, _> = StoreBuilder::new()
             .max_in_memory_entries(2)
-            .compaction_threshold(4)
+            .compaction_threshold(2)
             .open(&path)
             .unwrap();
 
-        // Force 4 flushes, which should not yet result in a compaction.
-        for f in 1..=store.cfg.compaction_threshold {
+        // Force 2 flushes, which should not yet result in a compaction.
+        for f in 1..=2 {
             for i in 1..=store.cfg.max_in_memory_entries + 1 {
                 store.put(i * f as usize, (f as usize).pow(2)).unwrap();
             }
         }
-        assert!(store.sstables[0].into_iter().map(Result::unwrap).eq([
+
+        let mut first_level_tables = store.levels[0].iter();
+        let first_table = first_level_tables
+            .next()
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap);
+        assert!(first_table.eq([
             Record {
                 key: 1,
                 value: Value::Some(1)
@@ -729,7 +802,12 @@ mod tests {
                 value: Value::Some(1)
             }
         ]));
-        assert!(store.sstables[1].into_iter().map(Result::unwrap).eq([
+        let second_table = first_level_tables
+            .next()
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap);
+        assert!(second_table.eq([
             Record {
                 key: 2,
                 value: Value::Some(4)
@@ -743,13 +821,18 @@ mod tests {
                 value: Value::Some(4)
             }
         ]));
+        assert_eq!(store.levels.len(), 1);
+        assert_eq!(store.levels[0].len(), 2);
 
         // Force another flush, which should result in a compaction of the oldest two tables.
         for i in 1..=store.cfg.max_in_memory_entries + 1 {
             store.put(i * 3, i * 3).unwrap();
         }
-        assert_eq!(store.sstables.len(), 4);
-        let expected_records_after_compaction = [
+        assert_eq!(store.levels.len(), 2);
+        assert_eq!(store.levels[0].len(), 1);
+        assert_eq!(store.levels[1].len(), 1);
+
+        let want_records_after_compaction = [
             Record {
                 key: 1,
                 value: Value::Some(1),
@@ -772,26 +855,31 @@ mod tests {
                 value: Value::Some(4),
             },
         ];
-        assert!(
-            store.sstables[0]
+        let compacted_table = store.levels[1].iter().next().unwrap();
+        assert_eq!(
+            compacted_table
                 .into_iter()
                 .map(Result::unwrap)
-                .eq(expected_records_after_compaction)
+                .collect::<Vec<Record<usize, usize>>>(),
+            want_records_after_compaction
         );
 
         drop(store);
         store = StoreBuilder::new()
             .max_in_memory_entries(2)
-            .compaction_threshold(4)
+            .compaction_threshold(3)
             .open(&path)
             .unwrap();
         // Compaction is durable.
-        assert_eq!(store.sstables.len(), 4);
+        assert_eq!(store.levels.len(), 2);
+        assert_eq!(store.levels[0].len(), 1);
+        assert_eq!(store.levels[1].len(), 1);
+        let compacted_table = store.levels[1].iter().next().unwrap();
         assert!(
-            store.sstables[0]
+            compacted_table
                 .into_iter()
                 .map(Result::unwrap)
-                .eq(expected_records_after_compaction)
+                .eq(want_records_after_compaction)
         );
         // And visible from the store.
         assert_matches!(store.get(&1).unwrap(), Return::Owned(1));
@@ -799,17 +887,15 @@ mod tests {
 
         // This is from the original table[2].
         assert_matches!(store.get(&3).unwrap(), Return::Owned(3));
-        // This is from the original table[3].
-        assert_matches!(store.get(&4).unwrap(), Return::Owned(16));
-        // This is from the original table[5]
-        assert_matches!(store.get(&6).unwrap(), Return::Owned(6));
 
         // Compact many.
         for f in 1..=100 {
             for i in 1..=store.cfg.max_in_memory_entries + 1 {
                 store.put(i * f as usize, (f as usize).pow(2)).unwrap();
             }
-            assert_eq!(store.sstables.len(), 4);
+            for l in &store.levels {
+                assert!(l.len() as u64 <= store.cfg.compaction_threshold);
+            }
         }
     }
 
@@ -825,11 +911,11 @@ mod tests {
         // Force 2 flushes, which should not yet result in a compaction.
         store.put(1, 2).unwrap();
         store.put(2, 4).unwrap();
-        assert_eq!(store.sstables.len(), 2);
+        assert_eq!(store.levels.len(), 1);
 
         let file = OpenOptions::new()
             .write(true)
-            .open(&store.sstables[0].path)
+            .open(&store.levels[0].tables.first().unwrap().path)
             .unwrap();
         file.write_at(&0x13371337u32.to_le_bytes(), 0).unwrap();
 

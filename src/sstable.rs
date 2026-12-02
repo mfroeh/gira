@@ -1,9 +1,11 @@
 use std::{
     borrow::Borrow,
+    collections::{BTreeSet, btree_set},
+    fmt::Debug,
     fs::{self, File},
     io::{BufWriter, Write},
     marker::PhantomData,
-    os::unix::fs::FileExt,
+    os::{fd::AsRawFd, unix::fs::FileExt},
     path::{Path, PathBuf},
 };
 
@@ -15,8 +17,8 @@ use crate::{
     sync_file,
 };
 
-#[derive(Debug)]
 pub(crate) struct SSTable<K, V> {
+    pub(crate) level: u64,
     pub(crate) idx: u64,
     offsets: Vec<u64>,
     file: File,
@@ -29,7 +31,7 @@ where
     K: DeserializeOwned,
     V: DeserializeOwned,
 {
-    pub(crate) fn open(path: PathBuf, idx: u64) -> Result<SSTable<K, V>, Error> {
+    pub(crate) fn open(path: PathBuf, level: u64, idx: u64) -> Result<SSTable<K, V>, Error> {
         let file = File::open(&path).map_err(Error::io(&path))?;
         let meta = file.metadata().map_err(Error::io(&path))?;
 
@@ -78,6 +80,7 @@ where
         Ok(SSTable {
             path: path.to_path_buf(),
             _pd: PhantomData,
+            level,
             idx,
             offsets,
             file,
@@ -146,6 +149,40 @@ impl<K, V> SSTable<K, V> {
     }
 }
 
+impl<K, V> Debug for SSTable<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SSTable")
+            .field("level", &self.level)
+            .field("idx", &self.idx)
+            .field("len", &self.offsets.len())
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+/// Ascending by age as determined by
+/// level: the higher the level, the older the table,
+/// then index: the lower the index, the older the table.
+impl<K, V> Ord for SSTable<K, V> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.level.cmp(&self.level).then(self.idx.cmp(&other.idx))
+    }
+}
+
+impl<K, V> PartialOrd for SSTable<K, V> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K, V> Eq for SSTable<K, V> {}
+
+impl<K, V> PartialEq for SSTable<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.level == other.level && self.idx == other.idx
+    }
+}
+
 pub(crate) struct SSTableIter<'a, K, V> {
     table: &'a SSTable<K, V>,
     idx: usize,
@@ -184,29 +221,111 @@ impl<'a, K: DeserializeOwned, V: DeserializeOwned> IntoIterator for &'a SSTable<
     }
 }
 
+pub(crate) struct CompactionLevel<K, V> {
+    pub(crate) level: u64,
+    pub(crate) tables: BTreeSet<SSTable<K, V>>,
+    pub(crate) dir: PathBuf,
+}
+
+impl<K, V> CompactionLevel<K, V> {
+    pub(crate) fn max_idx(&self) -> Option<u64> {
+        self.tables.iter().map(|t| t.idx).max()
+    }
+
+    /// Creates an iterator that iterates the tables of the level in order of oldest-first.
+    pub(crate) fn iter(&self) -> LevelIter<'_, K, V> {
+        self.into_iter()
+    }
+
+    pub(crate) fn push(&mut self, table: SSTable<K, V>) {
+        assert_eq!(table.level, self.level, "{:?} {:?}", self, table);
+        self.tables.insert(table);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.tables.len()
+    }
+}
+
+impl<K, V> Debug for CompactionLevel<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionLevel")
+            .field("level", &self.level)
+            .field("tables", &self.tables)
+            .field("dir", &self.dir)
+            .finish()
+    }
+}
+
+pub(crate) struct LevelIter<'a, K, V> {
+    iter: btree_set::Iter<'a, SSTable<K, V>>,
+}
+
+/// Iterates the tables of the level in order of oldest-first.
+impl<'a, K, V> Iterator for LevelIter<'a, K, V> {
+    type Item = &'a SSTable<K, V>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next()
+    }
+}
+
+impl<'a, K, V> DoubleEndedIterator for LevelIter<'a, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.iter.next_back()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a CompactionLevel<K, V> {
+    type Item = &'a SSTable<K, V>;
+
+    type IntoIter = LevelIter<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        LevelIter {
+            iter: self.tables.iter(),
+        }
+    }
+}
+
 pub(crate) fn open_all<K: DeserializeOwned, V: DeserializeOwned>(
     dir: &Path,
-) -> Result<Vec<SSTable<K, V>>, Error> {
-    let mut sstables = Vec::new();
-    for f in fs::read_dir(dir).map_err(Error::io(dir))? {
-        let f = f.map_err(Error::io(dir))?;
-        match f
-            .path()
-            .file_name()
-            .and_then(|fname| fname.to_str())
-            .map(|s| s.parse::<u64>())
-        {
+) -> Result<Vec<CompactionLevel<K, V>>, Error> {
+    let mut levels = Vec::new();
+    for level_dir in fs::read_dir(dir).map_err(Error::io(dir))? {
+        let dir = level_dir.map_err(Error::io(dir))?;
+        match dir.file_name().to_str().map(|s| s.parse::<u64>()) {
             None | Some(Err(_)) => {
-                return Err(err!("corrupted", &f.path(), "unexpected file name"));
+                return Err(err!("corrupted", &dir.path(), "unexpected directory name"));
             }
-            Some(Ok(idx)) => {
-                let table = SSTable::open(f.path(), idx)?;
-                sstables.push(table);
+            Some(Ok(level)) => {
+                let mut tables = BTreeSet::new();
+                for f in fs::read_dir(dir.path()).map_err(Error::io(dir.path()))? {
+                    let f = f.map_err(Error::io(dir.path()))?;
+                    match f.file_name().to_str().map(|s| s.parse::<u64>()) {
+                        None | Some(Err(_)) => {
+                            return Err(err!("corrupted", &f.path(), "unexpected file name"));
+                        }
+                        Some(Ok(idx)) => {
+                            let table = SSTable::open(f.path(), level, idx)?;
+                            tables.insert(table);
+                        }
+                    }
+                }
+                let level = CompactionLevel {
+                    level,
+                    dir: dir.path(),
+                    tables,
+                };
+                levels.push(level);
             }
         }
     }
-    sstables.sort_by_key(|table| table.idx);
-    Ok(sstables)
+    levels.sort_by_key(|l| l.level);
+    for (want, level) in (1..).zip(levels.iter()) {
+        assert_eq!(level.level, want);
+    }
+    Ok(levels)
 }
 
 pub(crate) fn write<K: Serialize, V: Serialize>(
@@ -247,7 +366,7 @@ pub(crate) fn write<K: Serialize, V: Serialize>(
             let e = e.into_error();
             Err(err!("io", path, e))
         }
-        Ok(file) => sync_file(&file, false).map_err(Error::io(path)),
+        Ok(file) => sync_file(file.as_raw_fd(), false).map_err(Error::io(path)),
     }
 }
 
@@ -308,7 +427,7 @@ mod tests {
 
         let (file, path) = open_rw_tmp_file();
         write(file, &path, map_iter(&map)).unwrap();
-        let table: SSTable<String, i32> = SSTable::open(path, 1).unwrap();
+        let table: SSTable<String, i32> = SSTable::open(path, 1, 1).unwrap();
 
         assert_eq!(table.get_key(0).unwrap().unwrap(), String::from("123"));
         assert_eq!(table.get_key(1).unwrap().unwrap(), String::from("456"));
@@ -331,13 +450,59 @@ mod tests {
 
         let (file, path) = open_rw_tmp_file();
         write(file, &path, map_iter(&map)).unwrap();
-        let table: SSTable<i32, i32> = SSTable::open(path, 1).unwrap();
+        let table: SSTable<i32, i32> = SSTable::open(path, 1, 1).unwrap();
 
         assert_eq!(table.binary_search(&0).unwrap(), None);
         assert_eq!(table.binary_search(&-10).unwrap(), None);
         assert_eq!(table.binary_search(&7).unwrap().unwrap(), Value::Tombstone);
         for i in 1..=6 {
             assert_eq!(table.binary_search(&i).unwrap().unwrap(), Value::Some(i));
+        }
+    }
+
+    #[test]
+    fn level_iter() {
+        let level = CompactionLevel {
+            dir: PathBuf::from(""),
+            level: 1,
+            tables: BTreeSet::<SSTable<i32, i32>>::from_iter([
+                SSTable {
+                    idx: 4,
+                    level: 1,
+                    offsets: Vec::new(),
+                    _pd: PhantomData,
+                    file: File::open(".").unwrap(),
+                    path: PathBuf::from("4"),
+                },
+                SSTable {
+                    idx: 3,
+                    level: 1,
+                    offsets: Vec::new(),
+                    _pd: PhantomData,
+                    file: File::open(".").unwrap(),
+                    path: PathBuf::from("3"),
+                },
+                SSTable {
+                    idx: 1,
+                    level: 1,
+                    offsets: Vec::new(),
+                    _pd: PhantomData,
+                    file: File::open(".").unwrap(),
+                    path: PathBuf::from("1"),
+                },
+                SSTable {
+                    idx: 2,
+                    level: 1,
+                    offsets: Vec::new(),
+                    _pd: PhantomData,
+                    file: File::open(".").unwrap(),
+                    path: PathBuf::from("2"),
+                },
+            ]),
+        };
+
+        for (i, table) in level.iter().enumerate() {
+            assert_eq!(i as u64 + 1, table.idx);
         }
     }
 }

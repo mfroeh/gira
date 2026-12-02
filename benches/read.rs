@@ -1,12 +1,12 @@
 use std::{
+    collections::HashMap,
     env, fs,
-    hint::black_box,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use gira::StoreBuilder;
+use gira::{Return, StoreBuilder};
 use rand::{random_iter, random_range};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -30,15 +30,21 @@ fn random_read(c: &mut Criterion) {
             .max_in_memory_entries(COUNT / 4)
             .open(dir)
             .unwrap();
+        let mut want = HashMap::with_capacity(COUNT);
         let tuples: Vec<(i64, i64)> = random_iter().zip(random_iter()).take(COUNT).collect();
         for &(key, value) in &tuples {
+            want.insert(key, value);
             store.put(key, value).unwrap();
         }
 
         b.iter(|| {
             let random_idx = random_range(0..COUNT);
             let key = tuples[random_idx].0;
-            black_box(store.get(&key).unwrap());
+            match store.get(&key).unwrap() {
+                Return::None => unreachable!(),
+                Return::Borrow(b) => assert_eq!(b, want.get(&key).unwrap()),
+                Return::Owned(o) => assert_eq!(o, *want.get(&key).unwrap()),
+            }
         })
     });
 }

@@ -23,7 +23,7 @@ fn unique_tmp_path() -> PathBuf {
 }
 
 fn random_write(c: &mut Criterion) {
-    const COUNT: usize = 100;
+    const COUNT: usize = 10000;
     c.bench_function(&format!("random-write-{}", COUNT), |b| {
         b.iter(|| {
             let dir = unique_tmp_path();

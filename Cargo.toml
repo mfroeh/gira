@@ -1,7 +1,18 @@
+cargo-features = ["profile-rustflags"]
+
 [package]
 name = "gira"
 version = "0.1.0"
 edition = "2024"
+
+[profile.release]
+lto = true
+rustflags = ["-Ctarget-cpu=native"]
+
+[profile.profiling]
+inherits = "release"
+debug = true
+rustflags = ["-Cforce-frame-pointers=true", "-Ctarget-cpu=native"]
 
 [[bench]]
 name = "write"
