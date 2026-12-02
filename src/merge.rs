@@ -21,7 +21,7 @@ impl<K: DeserializeOwned + Ord, V: DeserializeOwned> Iterator for MergeIter<'_, 
             (None, None) => None,
             (Some(_), None) => self.newer.next(),
             (None, Some(_)) => self.older.next(),
-            (Some(new), Some(old)) => match (new.as_ref(), old.as_ref()) {
+            (Some(lhs), Some(rhs)) => match (lhs.as_ref(), rhs.as_ref()) {
                 (Err(_), _) => self.newer.next(),
                 (_, Err(_)) => self.older.next(),
                 (Ok(left), Ok(right)) => match left.key.cmp(&right.key) {

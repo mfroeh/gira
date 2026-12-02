@@ -1,9 +1,10 @@
 use std::{
-    borrow::{self, Cow},
+    borrow::Cow,
     collections::{self, BTreeMap},
     env,
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind},
+    io::{self, BufWriter, ErrorKind, Write},
+    os::fd::{AsRawFd, RawFd},
     path::{Path, PathBuf},
 };
 
@@ -58,7 +59,7 @@ where
             .open(&path)
             .map_err(Error::io(&path))?;
         // If this log was re-opened from a previously killed process, it may have records in the page cache, that were not flushed to disk. By syncing here, we guarantee that we only serve data that is persisted on disk.
-        sync_file(&file, false).map_err(Error::io(&path))?;
+        sync_file(file.as_raw_fd(), false).map_err(Error::io(&path))?;
         replay(file, &path, into, recovery_mode)?;
         max_unflushed_idx = Some(idx);
     }
@@ -88,7 +89,7 @@ where
                 let truncate = |file: &mut File| -> Result<(), Error> {
                     file.set_len(off)
                         .map_err(|e| err!("io", path, e, "truncate"))?;
-                    sync_file(file, false).map_err(|e| err!("io", path, e, "fsync"))
+                    sync_file(file.as_raw_fd(), false).map_err(|e| err!("io", path, e, "fsync"))
                 };
 
                 use Consistency::*;
@@ -125,15 +126,7 @@ where
 pub(crate) struct Log {
     poisoned: bool,
     path: PathBuf,
-    file: File,
-    counter: u64,
-    sync_interval: u64,
-}
-
-impl Drop for Log {
-    fn drop(&mut self) {
-        let _ = sync_file(&self.file, false);
-    }
+    writer: BufferedWriter,
 }
 
 impl Log {
@@ -158,13 +151,12 @@ impl Log {
             Consistency::CorruptedTailRecovery { sync_interval } => sync_interval,
             Consistency::PointInTimeRecovery { sync_interval } => sync_interval,
         };
+        let writer = BufferedWriter::new(file, 8192, sync_interval.saturating_sub(1));
 
         Ok(Log {
             poisoned: false,
             path: path.to_path_buf(),
-            counter: 0,
-            file,
-            sync_interval,
+            writer,
         })
     }
 
@@ -176,7 +168,7 @@ impl Log {
         if self.poisoned {
             return Err(err!("poisoned", &self.path));
         }
-        record::write(key, value, &mut self.file, &self.path).map_err(|e| match &e {
+        record::write(key, value, &mut self.writer, &self.path).map_err(|e| match &e {
             Error::InvalidArgument { .. } => e,
             Error::IO { .. } => {
                 self.poisoned = true;
@@ -184,17 +176,7 @@ impl Log {
             }
             Error::Corrupted { .. } | Error::Poisoned { .. } => unreachable!(),
         })?;
-
-        self.counter += 1;
-        if self.counter >= self.sync_interval {
-            self.counter = 0;
-            sync_file(&self.file, false).map_err(|e| {
-                self.poisoned = true;
-                err!("poisoned", &self.path, "fsync: {e}")
-            })
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     pub(crate) fn delete(self) -> Result<(), Error> {
@@ -203,13 +185,57 @@ impl Log {
     }
 }
 
+#[derive(Debug)]
+struct BufferedWriter {
+    inner: BufWriter<File>,
+    writes: u64,
+    max_buffered_writes: u64,
+    fd: RawFd,
+}
+
+impl BufferedWriter {
+    pub(crate) fn new(file: File, capacity: usize, max_buffered_writes: u64) -> Self {
+        let fd = file.as_raw_fd();
+        Self {
+            inner: BufWriter::with_capacity(capacity, file),
+            writes: 0,
+            fd,
+            max_buffered_writes,
+        }
+    }
+}
+
+impl Write for BufferedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        let n = self.inner.write(buf)?;
+        if self.writes > self.max_buffered_writes {
+            self.flush()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()?;
+        sync_file(self.fd, false)?;
+        self.writes = 0;
+        Ok(())
+    }
+}
+
+impl Drop for BufferedWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 fn get_absolute(path: &Path) -> io::Result<Cow<'_, Path>> {
     if !path.is_absolute() {
         let mut absolute_path = env::current_dir()?;
         absolute_path.push(path);
-        Ok(borrow::Cow::Owned(absolute_path))
+        Ok(Cow::Owned(absolute_path))
     } else {
-        Ok(borrow::Cow::Borrowed(path))
+        Ok(Cow::Borrowed(path))
     }
 }
 
@@ -344,6 +370,7 @@ mod tests {
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
         file.write_all_at(&0x13371337u32.to_le_bytes(), second_start)
             .unwrap();
+        drop(log);
 
         let file = File::open(&path).unwrap();
         assert_matches!(
@@ -415,7 +442,8 @@ mod tests {
     #[test]
     fn replay_second_unexpected_eof() {
         let (file, path) = open_rw_tmp_file();
-        let mut log = Log::open(path.clone(), PointInTimeRecovery { sync_interval: 2 }).unwrap();
+        // Use AbsoluteConsistency such that all writes are flushed/synced before the tests below.
+        let mut log = Log::open(path.clone(), AbsoluteConsistency).unwrap();
         log.append(&String::from("abc"), Value::Some(&42)).unwrap();
         let second_start = file.metadata().unwrap().len();
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
@@ -441,7 +469,7 @@ mod tests {
                 assert_eq!(
                     map,
                     map_macro::btree_map! { String::from("abc") => Value::Some(42) },
-                    "{path:?}",
+                    "{path:?} {i}",
                 );
 
                 // File was truncated.
@@ -454,6 +482,8 @@ mod tests {
                 let mut log = Log::open(path.clone(), mode).unwrap();
                 log.append(&String::from("123"), Value::Some(&123)).unwrap();
                 let mut map = BTreeMap::new();
+                // Force flush to simulate real-world condition.
+                drop(log);
                 replay::<String, i32>(File::open(&path).unwrap(), &path, &mut map, mode).unwrap();
                 assert_eq!(
                     map,
