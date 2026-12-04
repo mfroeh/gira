@@ -203,12 +203,30 @@ impl<'a, V> From<Value<&'a V>> for Return<'a, V> {
     }
 }
 
-// TODO: Make WAL user space buffering optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consistency {
+    /// Issues a write syscall every time a log entry is appended followed by fdatasync.
+    /// Consistent in the case of process and OS crash for every acknowledged store operation.
+    /// At most one entry (the last unacknowledged store operation) may not be durable in the case of OS crash.
+    SyncedWrites,
+    /// Issues a write syscall every time a log entry is appended and fdatasync's after every `sync_interval` writes.
+    /// Consistent in the case of process crash for every acknowledged store operation.
+    /// Up to `sync_interval - 1` entries may not be durable in the case of OS crash.
+    DirectWrites { sync_interval: u64 },
+    /// Buffers up to `sync_interval` log entries in user space and only guarantees after every `sync_interval` log entries.
+    /// Potentially not consistent in the case of process crash in addition to OS crash.
+    /// Up to `sync_interval - 1` entries may not be durable in the case of process/OS crash.
+    BufferedWrites { sync_interval: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalRecoveryMode {
+    /// Any kind of error during loading is an error.
     AbsoluteConsistency,
-    CorruptedTailRecovery { sync_interval: u64 },
-    PointInTimeRecovery { sync_interval: u64 },
+    /// The logs tail is truncated, upon encountering EOF before all records were read.
+    CorruptedTail,
+    /// In addition to corrupted tail truncation, the log is truncated after the first encountered corrupted record, regardless of where it is found.
+    PointInTime,
 }
 
 #[derive(Debug)]
@@ -216,6 +234,7 @@ struct Config {
     max_in_memory_entries: usize,
     compaction_threshold: u64,
     consistency: Consistency,
+    wal_recovery_mode: WalRecoveryMode,
 }
 
 #[derive(Debug)]
@@ -229,7 +248,8 @@ impl Default for StoreBuilder {
             cfg: Config {
                 max_in_memory_entries: 1024,
                 compaction_threshold: 1024,
-                consistency: Consistency::PointInTimeRecovery { sync_interval: 64 },
+                consistency: Consistency::BufferedWrites { sync_interval: 64 },
+                wal_recovery_mode: WalRecoveryMode::PointInTime,
             },
         }
     }
@@ -261,6 +281,11 @@ impl StoreBuilder {
 
     pub fn consistency(mut self, new: Consistency) -> Self {
         self.cfg.consistency = new;
+        self
+    }
+
+    pub fn wal_recovery_mode(mut self, new: WalRecoveryMode) -> Self {
+        self.cfg.wal_recovery_mode = new;
         self
     }
 }
@@ -322,7 +347,7 @@ where
         fs::create_dir_all(&logs_dir).map_err(Error::io(&logs_dir))?;
 
         let mut map: BTreeMap<K, Value<V>> = BTreeMap::new();
-        let log_idx = log::replay_all(&logs_dir, max_idx, &mut map, cfg.consistency)
+        let log_idx = log::replay_all(&logs_dir, max_idx, &mut map, cfg.wal_recovery_mode)
             .context("replay WALs")?;
         let log_path = logs_dir.join(log_idx.to_string());
         let log = Log::open(log_path, cfg.consistency).context("open log")?;
