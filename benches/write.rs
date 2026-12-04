@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use gira::StoreBuilder;
 use rand::random;
 
@@ -25,20 +25,51 @@ fn unique_tmp_path() -> PathBuf {
 fn random_write(c: &mut Criterion) {
     const COUNT: usize = 10000;
     c.bench_function(&format!("random-write-{}", COUNT), |b| {
-        b.iter(|| {
-            let dir = unique_tmp_path();
-            let mut store = StoreBuilder::new()
-                .max_in_memory_entries(COUNT / 4)
-                .open(dir)
-                .unwrap();
-            for _ in 0..COUNT {
-                let key: i64 = random();
-                let value: i64 = random();
-                black_box(store.put(key, value).unwrap());
-            }
-        })
+        b.iter_batched(
+            || {
+                let dir = unique_tmp_path();
+                StoreBuilder::new()
+                    .max_in_memory_entries(COUNT / 4)
+                    .open(dir)
+                    .unwrap()
+            },
+            |mut store| {
+                for _ in 0..COUNT {
+                    let key: i64 = random();
+                    let value: i64 = random();
+                    black_box(store.put(key, value).unwrap());
+                }
+            },
+            BatchSize::LargeInput,
+        );
     });
 }
 
-criterion_group!(benches, random_write);
+fn random_write_no_sync(c: &mut Criterion) {
+    const COUNT: usize = 10000;
+    c.bench_function(&format!("random-write-no-sync-{}", COUNT), |b| {
+        b.iter_batched(
+            || {
+                let dir = unique_tmp_path();
+                StoreBuilder::new()
+                    .max_in_memory_entries(COUNT / 4)
+                    .consistency(gira::Consistency::BufferedWrites {
+                        sync_interval: COUNT as u64 + 1,
+                    })
+                    .open(dir)
+                    .unwrap()
+            },
+            |mut store| {
+                for _ in 0..COUNT {
+                    let key: i64 = random();
+                    let value: i64 = random();
+                    black_box(store.put(key, value).unwrap());
+                }
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+
+criterion_group!(benches, random_write, random_write_no_sync);
 criterion_main!(benches);

@@ -11,9 +11,9 @@ use std::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    Consistency::{self, AbsoluteConsistency},
+    Consistency::{self, BufferedWrites, DirectWrites, SyncedWrites},
     Error::{self},
-    Value, err,
+    Value, WalRecoveryMode, err,
     record::{self, Record},
     sync_directory, sync_file,
 };
@@ -22,7 +22,7 @@ pub(crate) fn replay_all<K, V>(
     dir: &Path,
     max_sstable_idx: u64,
     into: &mut BTreeMap<K, Value<V>>,
-    recovery_mode: Consistency,
+    recovery_mode: WalRecoveryMode,
 ) -> Result<u64, Error>
 where
     K: DeserializeOwned + Eq + Ord,
@@ -55,7 +55,7 @@ where
     for (idx, path) in unflushed_logs {
         let file = fs::OpenOptions::new()
             .read(true)
-            .write(recovery_mode != AbsoluteConsistency)
+            .write(recovery_mode != WalRecoveryMode::AbsoluteConsistency)
             .open(&path)
             .map_err(Error::io(&path))?;
         // If this log was re-opened from a previously killed process, it may have records in the page cache, that were not flushed to disk. By syncing here, we guarantee that we only serve data that is persisted on disk.
@@ -70,7 +70,7 @@ fn replay<K, V>(
     mut file: File,
     path: &Path,
     into: &mut collections::BTreeMap<K, Value<V>>,
-    recovery_mode: Consistency,
+    recovery_mode: WalRecoveryMode,
 ) -> Result<(), Error>
 where
     K: DeserializeOwned + Eq + Ord,
@@ -92,26 +92,23 @@ where
                     sync_file(file.as_raw_fd(), false).map_err(|e| err!("io", path, e, "fsync"))
                 };
 
-                use Consistency::*;
+                use WalRecoveryMode::*;
                 match (recovery_mode, &err) {
                     (AbsoluteConsistency, _) => return Err(err),
                     (_, Error::InvalidArgument { .. }) => return Err(err),
-                    (
-                        CorruptedTailRecovery { .. } | PointInTimeRecovery { .. },
-                        Error::IO { error, .. },
-                    ) => {
+                    (CorruptedTail | PointInTime, Error::IO { error, .. }) => {
                         return if ErrorKind::UnexpectedEof == error.kind() {
                             truncate(&mut file)
                         } else {
                             Err(err)
                         };
                     }
-                    (PointInTimeRecovery { .. }, Error::Corrupted { .. }) => {
+                    (PointInTime, Error::Corrupted { .. }) => {
                         truncate(&mut file)?;
                         return Ok(());
                     }
                     // TODO: Try to handle some of these gracefully (e.g. zero-filled tail)
-                    (CorruptedTailRecovery { .. }, Error::Corrupted { .. }) => {
+                    (CorruptedTail, Error::Corrupted { .. }) => {
                         return Err(err);
                     }
                     (_, Error::Poisoned { .. }) => unreachable!(),
@@ -130,7 +127,7 @@ pub(crate) struct Log {
 }
 
 impl Log {
-    pub(crate) fn open(path: PathBuf, mode: Consistency) -> Result<Log, Error> {
+    pub(crate) fn open(path: PathBuf, consistency: Consistency) -> Result<Log, Error> {
         let path = get_absolute(&path).map_err(Error::io(&path))?;
 
         let file = match File::create_new(&path) {
@@ -146,12 +143,7 @@ impl Log {
         }
         .map_err(Error::io(&path))?;
 
-        let sync_interval = match mode {
-            AbsoluteConsistency => 1,
-            Consistency::CorruptedTailRecovery { sync_interval } => sync_interval,
-            Consistency::PointInTimeRecovery { sync_interval } => sync_interval,
-        };
-        let writer = BufferedWriter::new(file, 8192, sync_interval.saturating_sub(1));
+        let writer = BufferedWriter::new(file, 8192, consistency);
 
         Ok(Log {
             poisoned: false,
@@ -188,19 +180,19 @@ impl Log {
 #[derive(Debug)]
 struct BufferedWriter {
     inner: BufWriter<File>,
-    writes: u64,
-    max_buffered_writes: u64,
     fd: RawFd,
+    writes: u64,
+    consistency: Consistency,
 }
 
 impl BufferedWriter {
-    pub(crate) fn new(file: File, capacity: usize, max_buffered_writes: u64) -> Self {
+    pub(crate) fn new(file: File, capacity: usize, consistency: Consistency) -> Self {
         let fd = file.as_raw_fd();
         Self {
             inner: BufWriter::with_capacity(capacity, file),
             writes: 0,
+            consistency,
             fd,
-            max_buffered_writes,
         }
     }
 }
@@ -208,11 +200,29 @@ impl BufferedWriter {
 impl Write for BufferedWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writes += 1;
-        let n = self.inner.write(buf)?;
-        if self.writes > self.max_buffered_writes {
-            self.flush()?;
+        match self.consistency {
+            SyncedWrites => {
+                self.inner.write_all(buf)?;
+                self.flush()?;
+                Ok(buf.len())
+            }
+            DirectWrites { sync_interval } => {
+                self.inner.write_all(buf)?;
+                self.inner.flush()?;
+                if self.writes >= sync_interval {
+                    sync_file(self.fd, false)?;
+                    self.writes = 0;
+                }
+                Ok(buf.len())
+            }
+            BufferedWrites { sync_interval } => {
+                self.inner.write_all(buf)?;
+                if self.writes >= sync_interval {
+                    self.flush()?;
+                }
+                Ok(buf.len())
+            }
         }
-        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -244,7 +254,7 @@ mod tests {
     use std::{assert_matches, collections::BTreeMap, os::unix::fs::FileExt};
 
     use crate::{
-        Consistency::{AbsoluteConsistency, CorruptedTailRecovery, PointInTimeRecovery},
+        Consistency::SyncedWrites,
         tests::{open_rw_tmp_file, unique_tmp_path},
     };
 
@@ -253,13 +263,13 @@ mod tests {
     #[test]
     fn append_replay_happy() {
         let path = unique_tmp_path();
-        let mut log = Log::open(path.clone(), AbsoluteConsistency).unwrap();
+        let mut log = Log::open(path.clone(), SyncedWrites).unwrap();
         log.append(&String::from("abc"), Value::Some(&42)).unwrap();
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
 
         let file = File::open(&path).unwrap();
         let mut map = BTreeMap::new();
-        replay(file, &path, &mut map, Consistency::AbsoluteConsistency).unwrap();
+        replay(file, &path, &mut map, WalRecoveryMode::AbsoluteConsistency).unwrap();
         assert_eq!(
             map,
             map_macro::btree_map! {
@@ -273,7 +283,7 @@ mod tests {
     #[cfg(not(target_vendor = "apple"))]
     fn log_append_poison_on_write_failure() {
         let path = PathBuf::from("/dev/full");
-        let mut log = Log::open(path, AbsoluteConsistency).unwrap();
+        let mut log = Log::open(path, SyncedWrites).unwrap();
         assert_matches!(
             log.append(&String::from("abc"), Value::Some(&42)),
             Err(Error::IO { .. })
@@ -289,14 +299,14 @@ mod tests {
     #[test]
     fn replay_type_mismatch() {
         let path = unique_tmp_path();
-        let mut log = Log::open(path.clone(), AbsoluteConsistency).unwrap();
+        let mut log = Log::open(path.clone(), SyncedWrites).unwrap();
         log.append(&String::from("abc"), Value::Some(&42)).unwrap();
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
 
-        for recovery_mode in [
-            Consistency::AbsoluteConsistency,
-            Consistency::CorruptedTailRecovery { sync_interval: 2 },
-            Consistency::PointInTimeRecovery { sync_interval: 2 },
+        for recovery in [
+            WalRecoveryMode::AbsoluteConsistency,
+            WalRecoveryMode::CorruptedTail,
+            WalRecoveryMode::PointInTime,
         ] {
             let file = File::open(&path).unwrap();
             assert_matches!(
@@ -304,7 +314,7 @@ mod tests {
                     file,
                     &path,
                     &mut BTreeMap::<i64, Value<i32>>::new(),
-                    recovery_mode
+                    recovery
                 ),
                 Err(Error::InvalidArgument { .. }),
             );
@@ -314,7 +324,7 @@ mod tests {
     #[test]
     fn replay_first_corrupted() {
         let (file, path) = open_rw_tmp_file();
-        let mut log = Log::open(path.clone(), AbsoluteConsistency).unwrap();
+        let mut log = Log::open(path.clone(), SyncedWrites).unwrap();
         log.append(&String::from("abc"), Value::Some(&42)).unwrap();
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
         file.write_all_at(&0x13371337u32.to_le_bytes(), 0).unwrap();
@@ -326,7 +336,7 @@ mod tests {
                     file,
                     &path,
                     &mut BTreeMap::<String, Value<i32>>::new(),
-                    AbsoluteConsistency
+                    WalRecoveryMode::AbsoluteConsistency
                 ),
                 Err(Error::Corrupted { .. }),
             );
@@ -339,7 +349,7 @@ mod tests {
                     file,
                     &path,
                     &mut BTreeMap::<String, Value<i32>>::new(),
-                    CorruptedTailRecovery { sync_interval: 2 }
+                    WalRecoveryMode::CorruptedTail,
                 ),
                 Err(Error::Corrupted { .. }),
             );
@@ -351,20 +361,14 @@ mod tests {
             .open(&path)
             .unwrap();
         let mut map = BTreeMap::<String, Value<i32>>::new();
-        replay(
-            file,
-            &path,
-            &mut map,
-            PointInTimeRecovery { sync_interval: 2 },
-        )
-        .unwrap();
+        replay(file, &path, &mut map, WalRecoveryMode::PointInTime).unwrap();
         assert_eq!(map, map_macro::btree_map! {});
     }
 
     #[test]
     fn replay_second_corrupted() {
         let (file, path) = open_rw_tmp_file();
-        let mut log = Log::open(path.clone(), AbsoluteConsistency).unwrap();
+        let mut log = Log::open(path.clone(), SyncedWrites).unwrap();
         log.append(&String::from("abc"), Value::Some(&42)).unwrap();
         let second_start = file.metadata().unwrap().len();
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
@@ -378,7 +382,7 @@ mod tests {
                 file,
                 &path,
                 &mut BTreeMap::<String, Value<i32>>::new(),
-                AbsoluteConsistency
+                WalRecoveryMode::AbsoluteConsistency,
             ),
             Err(Error::Corrupted { .. }),
         );
@@ -389,7 +393,7 @@ mod tests {
                 file,
                 &path,
                 &mut BTreeMap::<String, Value<i32>>::new(),
-                CorruptedTailRecovery { sync_interval: 2 },
+                WalRecoveryMode::CorruptedTail,
             ),
             Err(Error::Corrupted { .. }),
         );
@@ -400,13 +404,7 @@ mod tests {
             .open(&path)
             .unwrap();
         let mut map = BTreeMap::<String, Value<i32>>::new();
-        replay(
-            file,
-            &path,
-            &mut map,
-            PointInTimeRecovery { sync_interval: 2 },
-        )
-        .unwrap();
+        replay(file, &path, &mut map, WalRecoveryMode::PointInTime).unwrap();
         assert_eq!(
             map,
             map_macro::btree_map! {
@@ -418,7 +416,7 @@ mod tests {
     #[test]
     fn replay_second_unexpected_eof_absolute_consistency() {
         let (file, path) = open_rw_tmp_file();
-        let mut log = Log::open(path.clone(), AbsoluteConsistency).unwrap();
+        let mut log = Log::open(path.clone(), SyncedWrites).unwrap();
         log.append(&String::from("abc"), Value::Some(&42)).unwrap();
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
         let file_len = file.metadata().unwrap().len();
@@ -430,7 +428,12 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(file_len - 3).unwrap();
-        let res = replay::<String, i32>(file, &path, &mut BTreeMap::new(), AbsoluteConsistency);
+        let res = replay::<String, i32>(
+            file,
+            &path,
+            &mut BTreeMap::new(),
+            WalRecoveryMode::AbsoluteConsistency,
+        );
         assert_matches!(res, Err(Error::IO { .. }));
         // File was not truncated.
         assert_eq!(
@@ -443,17 +446,14 @@ mod tests {
     fn replay_second_unexpected_eof() {
         let (file, path) = open_rw_tmp_file();
         // Use AbsoluteConsistency such that all writes are flushed/synced before the tests below.
-        let mut log = Log::open(path.clone(), AbsoluteConsistency).unwrap();
+        let mut log = Log::open(path.clone(), SyncedWrites).unwrap();
         log.append(&String::from("abc"), Value::Some(&42)).unwrap();
         let second_start = file.metadata().unwrap().len();
         log.append(&String::from("123"), Value::Some(&123)).unwrap();
         let file_len = file.metadata().unwrap().len();
         let second_len = file_len - second_start;
 
-        for mode in [
-            CorruptedTailRecovery { sync_interval: 2 },
-            PointInTimeRecovery { sync_interval: 2 },
-        ] {
+        for mode in [WalRecoveryMode::CorruptedTail, WalRecoveryMode::PointInTime] {
             for i in 1..second_len {
                 // Simulate incomplete write.
                 let file = OpenOptions::new()
@@ -479,11 +479,9 @@ mod tests {
                 );
 
                 // Appending still works as expected.
-                let mut log = Log::open(path.clone(), mode).unwrap();
+                let mut log = Log::open(path.clone(), SyncedWrites).unwrap();
                 log.append(&String::from("123"), Value::Some(&123)).unwrap();
                 let mut map = BTreeMap::new();
-                // Force flush to simulate real-world condition.
-                drop(log);
                 replay::<String, i32>(File::open(&path).unwrap(), &path, &mut map, mode).unwrap();
                 assert_eq!(
                     map,
